@@ -1250,8 +1250,10 @@ const server = http.createServer((req, res) => {
   if (req.method === 'POST' && req.url === '/api/settings/class-display') {
     readBody(req, (err, body) => {
       if (err || !body.class_code) { sendJSON(res, { error: 'bad request' }, 400); return; }
-      const value = ['classic', 'adventure'].indexOf(body.value) >= 0 ? body.value : '';
-      const key = 'display_mode:class:' + body.class_code;
+      // field 'choice'：子どもが自分で表示を選べるか（'open' ＝ロックを外す／'' ＝クラスの表示に従う）
+      const isChoice = body.field === 'choice';
+      const value = isChoice ? (body.value === 'open' ? 'open' : '') : (['classic', 'adventure'].indexOf(body.value) >= 0 ? body.value : '');
+      const key = (isChoice ? 'display_choice:class:' : 'display_mode:class:') + body.class_code;
       const save = () => {
         supabase('GET', 'school_settings?key=eq.'+encodeURIComponent(key), null, (e, rows) => {
           const done = (e2, d2, st) => {
@@ -1368,6 +1370,34 @@ const server = http.createServer((req, res) => {
           const assigned = (Array.isArray(tc) && tc.length) || me.class_code === code;
           if (!assigned) { sendJSON(res, { error: 'このクラスの採点基準は変えられません' }, 403); return; }
           run(false);
+        });
+      });
+    });
+    return;
+  }
+
+  // 子どもが自分で選ぶ画面の表示。先生がクラスのロックを外している（display_choice:class:<クラス> が 'open'）ときだけ保存できる
+  // value: 'classic' | 'adventure' | ''（空ならクラスの表示に従う）。school_settings に 'display_mode:student:<id>' で保存
+  if (req.method === 'POST' && req.url === '/api/settings/student-display') {
+    readBody(req, (err, body) => {
+      if (err || !body.student_id) { sendJSON(res, { error: 'bad request' }, 400); return; }
+      const value = ['classic', 'adventure'].indexOf(body.value) >= 0 ? body.value : '';
+      supabase('GET', 'students?select=id,class_code&id=eq.' + encodeURIComponent(body.student_id), null, (e, sts) => {
+        const st = (Array.isArray(sts) && sts.length) ? sts[0] : null;
+        if (!st) { sendJSON(res, { error: 'unauthorized' }, 403); return; }
+        const lockKey = 'display_choice:class:' + (st.class_code || '');
+        supabase('GET', 'school_settings?select=value&key=eq.' + encodeURIComponent(lockKey), null, (e1, lk) => {
+          const open = Array.isArray(lk) && lk.length && lk[0].value === 'open';
+          if (!open) { sendJSON(res, { error: '先生が まだ えらべるように していません' }, 403); return; }
+          const key = 'display_mode:student:' + st.id;
+          supabase('GET', 'school_settings?select=key&key=eq.' + encodeURIComponent(key), null, (e2, rows) => {
+            const done = (e3, d3, code) => {
+              if (e3 || (code && code >= 400)) { sendJSON(res, { error: '保存できませんでした' }, 500); return; }
+              sendJSON(res, { ok: true, value });
+            };
+            if (Array.isArray(rows) && rows.length) supabase('PATCH', 'school_settings?key=eq.' + encodeURIComponent(key), { value, updated_at: new Date().toISOString() }, done);
+            else supabase('POST', 'school_settings', { key, value }, done);
+          });
         });
       });
     });
