@@ -2083,6 +2083,7 @@ const server = http.createServer((req, res) => {
 
   // AI分析
   if (req.method === 'POST' && req.url === '/api/analyze') {
+    const tReq = Date.now();   // 研究用：サーバーが依頼を受けてから返すまでの時間を測る
     readBody(req, (err, body) => {
       if (err) { sendJSON(res, { error: 'bad request' }, 400); return; }
       // ゲスト（ログインせずに試す人）からの採点は、同じ回線ごとに回数の上限を設ける
@@ -2317,6 +2318,9 @@ const server = http.createServer((req, res) => {
       };
 
       let lastError = 'AIから応答が得られませんでした';
+      // 研究用：試したAIごとの結果（モデル名・成否・かかった時間・失敗の理由）を残す
+      const tried = [];
+      const triedOf = (att, result, ok, why) => tried.push({ model: result.model || att.model, ok: ok, ms: result.ms || 0, why: why || '' });
       const tryAt = (i) => {
         if (i >= attempts.length) {
           sendJSON(res, { error: lastError + '。もう一度お試しください。', content: '' }, 502);
@@ -2325,6 +2329,7 @@ const server = http.createServer((req, res) => {
         const att = attempts[i];
         callOnce(att, (result) => {
           if (!result.ok) {
+            triedOf(att, result, false, /timeout/.test(String(result.log || '')) ? '時間切れ' : 'エラー');
             console.error('[AI] try' + (i + 1) + ' model=' + att.model + ' failed: ' + result.log);
             lastError = result.error;
             if (result.retry === false) {
@@ -2335,6 +2340,7 @@ const server = http.createServer((req, res) => {
             return;
           }
           if (!isUsable(result.content, result.finish)) {
+            triedOf(att, result, false, result.finish === 'length' ? '途中で切れた' : '形が不十分');
             console.warn('[AI] try' + (i + 1) + ' model=' + result.model + ' unusable (finish=' + result.finish
                          + ', len=' + result.content.length + ') → やり直します');
             lastError = result.finish === 'length'
@@ -2351,7 +2357,10 @@ const server = http.createServer((req, res) => {
             .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, '')
             .replace(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')
             .replace(/\uFFFD/g, '');
-          sendJSON(res, { content, model: result.model, attempts: i + 1 });
+          triedOf(att, result, true, '');
+          // timing は研究用の記録（採点の結果には影響しない）
+          sendJSON(res, { content, model: result.model, attempts: i + 1,
+                          timing: { ai_ms: result.ms || 0, server_ms: Date.now() - tReq, attempt: i + 1, tried: tried } });
         });
       };
       tryAt(0);
