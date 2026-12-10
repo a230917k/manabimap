@@ -39,6 +39,19 @@ function cleanCriteria(c) {
         return { name: String(c.name || '').replace(/<[^>]+>/g, '').trim().slice(0, 40) || '名前のない基準', note: txt(c.note).slice(0, 300),
           weights: { total, subject }, guide: { observation: txt(g.observation), depth_hints: txt(g.depth_hints), feedback: txt(g.feedback) } };
       }
+// 児童用のパスワード：6文字（0とo、1とlなど、まぎらわしい字は使わない）
+function genKidPassword() {
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+  let p = ''; const b = _crypto.randomBytes(6);
+  for (let i = 0; i < 6; i++) p += chars[b[i] % chars.length];
+  return p;
+}
+// QRログインカード用の鍵（推測できない長い文字列）
+function genLoginKey() { return _crypto.randomBytes(18).toString('hex'); }
+function sameSecret(a, b) {
+  const x = Buffer.from(String(a || '')), y = Buffer.from(String(b || ''));
+  return x.length > 0 && x.length === y.length && _crypto.timingSafeEqual(x, y);
+}
 function genPassword() {
   const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
   let p = ''; const b = _crypto.randomBytes(8);
@@ -246,10 +259,24 @@ function supabase(method, path, body, callback) {
   req.end();
 }
 
+// 返事に、保存してあるパスワードのハッシュ（scrypt$…）とQRログインの鍵（login_key）が出ないようにする。
+// 代わりに has_password（発行済みか）だけを残す。発行したその場で見せるパスワード（ハッシュでないもの）はそのまま。
+function _scrubSecrets(k, v) {
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    const hashed = typeof v.password === 'string' && v.password.indexOf('scrypt$') === 0;
+    if (hashed || Object.prototype.hasOwnProperty.call(v, 'login_key')) {
+      const o = Object.assign({}, v);
+      if (hashed) { delete o.password; o.has_password = true; }
+      delete o.login_key;
+      return o;
+    }
+  }
+  return v;
+}
 function sendJSON(res, data, status) {
   // charset を明示しないとブラウザ側の推測で化けることがある
   res.writeHead(status || 200, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(data));
+  res.end(JSON.stringify(data, _scrubSecrets));
 }
 
 function readBody(req, callback) {
@@ -261,6 +288,20 @@ function readBody(req, callback) {
     const body = Buffer.concat(chunks).toString('utf8');
     try { callback(null, JSON.parse(body)); }
     catch(e) { callback(e); }
+  });
+}
+
+// そのクラスを扱えるか：学校コードの管理者、管理者権限のある先生、そのクラスの担当の先生
+function canManageClass(body, classCode, cb) {
+  if (body.school_code && body.school_code === SCHOOL_CODE) { cb(true); return; }
+  if (!body.actor_id) { cb(false, 'unauthorized'); return; }
+  supabase('GET', 'teachers?id=eq.' + encodeURIComponent(body.actor_id), null, (e, trs) => {
+    const me = (Array.isArray(trs) && trs.length) ? trs[0] : null;
+    if (!me) { cb(false, 'unauthorized'); return; }
+    if (me.is_admin === true || /校長|教頭|副校長|管理者/.test(String(me.role || ''))) { cb(true); return; }
+    supabase('GET', 'teacher_classes?teacher_id=eq.' + encodeURIComponent(me.id) + '&class_code=eq.' + encodeURIComponent(classCode), null, (e2, tc) => {
+      cb(!!((Array.isArray(tc) && tc.length) || me.class_code === classCode));
+    });
   });
 }
 
@@ -767,12 +808,66 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // 児童のパスワードを発行する（先生・管理者）。
+  // body: { class_code, mode: 'missing'（まだない児童だけ）| 'all'（全員を新しく）| 'one'（student_id の1人）, student_id, actor_id, school_code }
+  // 新しく発行した児童は、QRログインカードの鍵も新しくなる（前のパスワードとカードは使えなくなる）。
+  // パスワードは元に戻せない形（scrypt）で保存し、返すのはこの1回だけ。
+  if (req.method === 'POST' && req.url === '/api/students/password') {
+    readBody(req, (err, body) => {
+      if (err || !body.class_code) { sendJSON(res, { error: 'bad request' }, 400); return; }
+      canManageClass(body, body.class_code, (ok, why) => {
+        if (!ok) { sendJSON(res, { error: why || 'このクラスの児童は変えられません' }, 403); return; }
+        supabase('GET', 'students?select=id,name,account_id,password,class_code&class_code=eq.' + encodeURIComponent(body.class_code), null, (e, sts) => {
+          let list = Array.isArray(sts) ? sts : [];
+          if (body.mode === 'one') list = list.filter(s => s.id === body.student_id);
+          else if (body.mode !== 'all') list = list.filter(s => !s.password);
+          if (!list.length) { sendJSON(res, { ok: true, issued: [] }); return; }
+          const issued = []; let left = list.length, failed = 0;
+          list.forEach(s => {
+            const pw = genKidPassword();
+            supabase('PATCH', 'students?id=eq.' + encodeURIComponent(s.id), { password: hashPassword(pw), login_key: genLoginKey() }, (e2, d2, st) => {
+              if (e2 || (st && st >= 400)) failed++;
+              else issued.push({ id: s.id, name: s.name, account_id: s.account_id, password: pw });
+              if (--left === 0) sendJSON(res, failed && !issued.length ? { error: '保存できませんでした。SQL（列の追加）を実行したか確かめてください' } : { ok: true, issued, failed });
+            });
+          });
+        });
+      });
+    });
+    return;
+  }
+  // QRログインカードの鍵（先生・管理者がカードを印刷するとき）。鍵がない児童には作る
+  if (req.method === 'POST' && req.url === '/api/students/card-keys') {
+    readBody(req, (err, body) => {
+      if (err || !body.class_code) { sendJSON(res, { error: 'bad request' }, 400); return; }
+      canManageClass(body, body.class_code, (ok, why) => {
+        if (!ok) { sendJSON(res, { error: why || 'このクラスのカードは作れません' }, 403); return; }
+        supabase('GET', 'students?select=id,login_key&class_code=eq.' + encodeURIComponent(body.class_code), null, (e, sts) => {
+          if (!Array.isArray(sts)) { sendJSON(res, { error: '読み込めませんでした。SQL（列の追加）を実行したか確かめてください' }, 500); return; }
+          const keys = {}; const need = [];
+          sts.forEach(s => { if (s.login_key) keys[s.id] = s.login_key; else need.push(s.id); });
+          if (!need.length) { sendJSON(res, { ok: true, keys }); return; }
+          let left = need.length;
+          need.forEach(id => {
+            const k = genLoginKey();
+            supabase('PATCH', 'students?id=eq.' + encodeURIComponent(id), { login_key: k }, (e2, d2, st) => {
+              if (!(e2 || (st && st >= 400))) keys[id] = k;
+              if (--left === 0) sendJSON(res, { ok: true, keys });
+            });
+          });
+        });
+      });
+    });
+    return;
+  }
+
   // 児童ログイン（クラスコード＋アカウントID＋名前の3つで認証）
   if (req.method === 'POST' && req.url === '/api/students/login') {
     readBody(req, (err, body) => {
       if (err) { sendJSON(res, { error: 'bad request' }, 400); return; }
       const { account_id, name, code } = body;
-      if (!account_id || !name || !code) {
+      const qrKey = body.key ? String(body.key) : '';
+      if (!account_id || !code || (!name && !qrKey)) {
         sendJSON(res, { error: 'missing fields' }, 400); return;
       }
       // クラスコード＋アカウントIDで検索
@@ -781,6 +876,11 @@ const server = http.createServer((req, res) => {
         null, (err, data) => {
           const student = Array.isArray(data) && data.length ? data[0] : null;
           if (!student) { sendJSON(res, { student: null }); return; }
+          // QRログインカード：クラスコード＋アカウントID＋カードの鍵
+          if (qrKey) {
+            sendJSON(res, (student.login_key && sameSecret(student.login_key, qrKey)) ? { student } : { student: null, card_expired: true });
+            return;
+          }
           // 名前照合（空白の全角/半角/なしを吸収）
           function normalizeName(s) {
             if (!s) return '';
@@ -793,6 +893,11 @@ const server = http.createServer((req, res) => {
           const nameMatch = normalizeName(student.name) === inputNorm
                          || normalizeName(student.yomi) === inputNorm;
           if (nameMatch) {
+            // パスワードを発行済みの児童は、パスワードも確かめる（まだ発行していない児童は、今までどおり3つで入れる）
+            if (student.password) {
+              if (!body.password) { sendJSON(res, { student: null, need_password: true }); return; }
+              if (!verifyPassword(student.password, String(body.password).trim().toLowerCase())) { sendJSON(res, { student: null, wrong_password: true }); return; }
+            }
             sendJSON(res, { student });
           } else {
             sendJSON(res, { student: null });
